@@ -71,6 +71,24 @@ pub fn repo_name_from_url(url: &str) -> String {
     }
 }
 
+/// Point an existing clone's `origin` at a new URL, after the user edits the
+/// tracked repo's URL. The mirror itself (directory, history, bundles) stays.
+pub fn set_remote_url(path: &Path, url: &str) -> Result<(), String> {
+    let grepo = Repository::open(path).map_err(|e| format!("cannot open local clone: {e}"))?;
+    // git2 has no Remote::set_url, so recreate `origin` with the new URL.
+    // git_remote_create overwrites an existing remote of the same name and
+    // persists to disk, matching how the clone was originally set up. The
+    // default refspec matches FETCH_REFSPEC, and fetch always passes that
+    // refspec explicitly, so nothing else about the remote changes.
+    if grepo.find_remote("origin").is_ok() {
+        grepo.remote_delete("origin")
+            .map_err(|e| format!("cannot update remote URL: {e}"))?;
+    }
+    grepo.remote("origin", url)
+        .map_err(|e| format!("cannot update remote URL: {e}"))?;
+    Ok(())
+}
+
 pub fn sanitize(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -600,6 +618,55 @@ mod tests {
         assert!(fetch_saw, "fetch progress never reached the hub");
         assert!(clone_saw, "transfer progress never reached the hub");
         for d in [&src, &mirror, &backups] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// Editing a repo's URL repoints `origin` but must leave the local mirror's
+    /// history and checkout intact (the whole point of keeping the directory).
+    #[test]
+    fn set_remote_url_repoints_origin_and_keeps_history() {
+        let base =
+            std::env::temp_dir().join(format!("githoarder-seturl-test-{}", std::process::id()));
+        let src = base.join("src");
+        let mirror = base.join("mirror");
+        for d in [&src, &mirror] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let git = |args: &[&str]| run_git(args, Some(&src)).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(src.join("a.txt"), "a").unwrap();
+        git(&["-c", "user.email=t@t", "-c", "user.name=t", "add", "-A"]);
+        git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "one"]);
+        let src_url = src.to_string_lossy().to_string();
+
+        // Clone so the mirror has a real origin and history to preserve.
+        Repository::clone(&src_url, &mirror).unwrap();
+        let before = Repository::open(&mirror)
+            .unwrap()
+            .find_remote("origin")
+            .unwrap()
+            .url()
+            .unwrap()
+            .to_string();
+        assert_eq!(before, src_url);
+
+        // Point it somewhere new, exactly as the edit handler does.
+        let new_url = "https://example.com/renamed/repo.git";
+        set_remote_url(&mirror, new_url).unwrap();
+
+        let grepo = Repository::open(&mirror).unwrap();
+        let after = grepo.find_remote("origin").unwrap().url().unwrap().to_string();
+        assert_eq!(after, new_url, "origin URL was not updated");
+        // History and checkout survive the URL change.
+        assert!(mirror.join(".git").exists());
+        assert!(
+            grepo.find_reference("HEAD").unwrap().peel_to_commit().is_ok(),
+            "history was lost after changing the remote URL"
+        );
+
+        for d in [&src, &mirror] {
             let _ = std::fs::remove_dir_all(d);
         }
     }

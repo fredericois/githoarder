@@ -573,6 +573,23 @@ pub fn delete_repo(conn: &Connection, repo_id: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Point a repo at a new URL (e.g. after the owner renamed their account).
+/// The local mirror path is keyed by repo id, so history and bundles survive.
+pub fn update_repo(
+    conn: &Connection,
+    repo_id: i64,
+    url: &str,
+    name: &str,
+    interval_secs: i64,
+    credential_id: Option<i64>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE repos SET url = ?1, name = ?2, interval_secs = ?3, credential_id = ?4 WHERE id = ?5",
+        params![url, name, interval_secs, credential_id, repo_id],
+    )?;
+    Ok(())
+}
+
 /// Switch a repo's branch scope and, for "specific", the branch it tracks.
 pub fn update_repo_scope(
     conn: &Connection,

@@ -53,6 +53,10 @@ struct RepoView {
     status_label: String,
     status_class: String,
     interval_display: String,
+    /// Interval split into form fields for the edit modal.
+    interval_value: i64,
+    interval_unit: String,
+    credential_id: Option<i64>,
     last_sync_display: String,
     last_error: String,
     backup_count: i64,
@@ -104,6 +108,14 @@ struct AddRepoForm {
     credential_id: String,
     /// "all" mirrors every branch; anything else means the default branch only.
     branch_scope: String,
+}
+
+#[derive(Deserialize)]
+struct EditRepoForm {
+    url: String,
+    interval_value: String,
+    interval_unit: String,
+    credential_id: String,
 }
 
 #[derive(Deserialize)]
@@ -201,6 +213,7 @@ fn status_info(status: &str) -> (&'static str, &'static str) {
 
 fn repo_view(repo: &Repo, backup_count: i64, progress: Option<Progress>) -> RepoView {
     let (status_label, status_class) = status_info(&repo.last_status);
+    let (interval_value, interval_unit) = interval_parts(repo.interval_secs);
     RepoView {
         id: repo.id,
         name: repo.name.clone(),
@@ -218,6 +231,9 @@ fn repo_view(repo: &Repo, backup_count: i64, progress: Option<Progress>) -> Repo
         status_label: status_label.to_string(),
         status_class: status_class.to_string(),
         interval_display: humanize_interval(repo.interval_secs),
+        interval_value,
+        interval_unit: interval_unit.to_string(),
+        credential_id: repo.credential_id,
         last_sync_display: humanize_time(repo.last_sync_at),
         last_error: repo.last_error.clone(),
         backup_count,
@@ -291,6 +307,17 @@ fn humanize_interval(secs: i64) -> String {
     }
 }
 
+/// Split a duration into the (value, unit) pair the interval form uses.
+fn interval_parts(secs: i64) -> (i64, &'static str) {
+    if secs >= 86_400 && secs % 86_400 == 0 {
+        (secs / 86_400, "days")
+    } else if secs >= 3_600 && secs % 3_600 == 0 {
+        (secs / 3_600, "hours")
+    } else {
+        ((secs + 59) / 60, "minutes")
+    }
+}
+
 fn humanize_time(ts: Option<i64>) -> String {
     match ts {
         None => "never".to_string(),
@@ -343,6 +370,7 @@ fn flash_message(code: Option<&String>) -> String {
         Some("synced") => "Sync triggered.".to_string(),
         Some("deleted") => "Repository removed. Existing backups were kept.".to_string(),
         Some("scope_updated") => "Branch scope updated.".to_string(),
+        Some("repo_updated") => "Repository updated; syncing with the new settings.".to_string(),
         Some("user_created") => "User created.".to_string(),
         Some("password_updated") => "Password updated.".to_string(),
         Some("account_deleted") => "Account deleted.".to_string(),
@@ -606,6 +634,43 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
 }
 
 /// `POST /repos`: add a repository to track.
+/// Parse the interval form fields into seconds; `Err` carries a flash code.
+fn parse_interval(value: &str, unit: &str) -> Result<i64, &'static str> {
+    let value: i64 = value.trim().parse().map_err(|_| "invalid_interval")?;
+    if value < 1 {
+        return Err("invalid_interval");
+    }
+    let factor = match unit.trim() {
+        "minutes" => 1,
+        "hours" => 60,
+        "days" => 1_440,
+        _ => return Err("invalid_interval"),
+    };
+    let secs = value * 60 * factor;
+    if !(300..=2_592_000).contains(&secs) {
+        return Err("invalid_interval");
+    }
+    Ok(secs)
+}
+
+/// Resolve the credential dropdown; `Err` carries a flash code.
+fn resolve_credential(
+    state: &AppState,
+    user_id: i64,
+    raw: &str,
+) -> Result<Option<i64>, &'static str> {
+    match raw.trim() {
+        "" => Ok(None),
+        s => {
+            let conn = db_conn(state);
+            match s.parse::<i64>() {
+                Ok(id) if db::get_credential_for_user(&conn, id, user_id).is_some() => Ok(Some(id)),
+                _ => Err("invalid_credential"),
+            }
+        }
+    }
+}
+
 async fn add_repo(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -614,36 +679,13 @@ async fn add_repo(
     if git::validate_repo_url(&form.url).is_err() {
         return redirect_flash("/", None, Some("invalid_url"));
     }
-    let value: i64 = match form.interval_value.trim().parse() {
+    let interval_secs = match parse_interval(&form.interval_value, &form.interval_unit) {
         Ok(v) => v,
-        Err(_) => return redirect_flash("/", None, Some("invalid_interval")),
+        Err(code) => return redirect_flash("/", None, Some(code)),
     };
-    if value < 1 {
-        return redirect_flash("/", None, Some("invalid_interval"));
-    }
-    let factor = match form.interval_unit.trim() {
-        "minutes" => 1,
-        "hours" => 60,
-        "days" => 1_440,
-        _ => return redirect_flash("/", None, Some("invalid_interval")),
-    };
-    let interval_secs = value * 60 * factor;
-    if !(300..=2_592_000).contains(&interval_secs) {
-        return redirect_flash("/", None, Some("invalid_interval"));
-    }
-    let credential_id = match form.credential_id.trim() {
-        "" => None,
-        raw => match raw.parse::<i64>() {
-            Ok(id) => {
-                let conn = db_conn(&state);
-                if db::get_credential_for_user(&conn, id, user.0.id).is_some() {
-                    Some(id)
-                } else {
-                    return redirect_flash("/", None, Some("invalid_credential"));
-                }
-            }
-            Err(_) => return redirect_flash("/", None, Some("invalid_credential")),
-        },
+    let credential_id = match resolve_credential(&state, user.0.id, &form.credential_id) {
+        Ok(v) => v,
+        Err(code) => return redirect_flash("/", None, Some(code)),
     };
 
     let url = form.url.trim().to_string();
@@ -684,6 +726,74 @@ async fn add_repo(
         }
         _ => redirect_flash("/", None, Some("duplicate")),
     }
+}
+
+/// Point a tracked repository at a new URL (e.g. after a GitHub username
+/// change), and adjust its interval and credential. The local mirror keeps
+/// its directory, history, and bundles; only the `origin` remote moves.
+async fn update_repo(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<i64>,
+    Form(form): Form<EditRepoForm>,
+) -> Response {
+    let back = format!("/repos/{id}");
+    if git::validate_repo_url(&form.url).is_err() {
+        return redirect_flash(&back, None, Some("invalid_url"));
+    }
+    let interval_secs = match parse_interval(&form.interval_value, &form.interval_unit) {
+        Ok(v) => v,
+        Err(code) => return redirect_flash(&back, None, Some(code)),
+    };
+    let credential_id = match resolve_credential(&state, user.0.id, &form.credential_id) {
+        Ok(v) => v,
+        Err(code) => return redirect_flash(&back, None, Some(code)),
+    };
+
+    let url = form.url.trim().to_string();
+    let name = git::repo_name_from_url(&url);
+
+    let repo = {
+        let conn = db_conn(&state);
+        db::get_repo_for_user(&conn, id, user.0.id)
+    };
+    let Some(repo) = repo else {
+        return redirect_flash("/", None, Some("not_found"));
+    };
+    // Reject a URL another of the user's repositories already tracks.
+    {
+        let conn = db_conn(&state);
+        if let Some(other) = db::find_repo_by_url(&conn, user.0.id, &url) {
+            if other.id != id {
+                return redirect_flash(&back, None, Some("duplicate"));
+            }
+        }
+    }
+    // Move the existing clone's origin before the row changes, so a failed
+    // remote update leaves the stored URL untouched. A repo that was never
+    // cloned has nothing to repoint; its first sync uses the new URL anyway.
+    let path = std::path::Path::new(&repo.path);
+    if path.join(".git").exists() {
+        if let Err(e) = git::set_remote_url(path, &url) {
+            eprintln!("failed to update origin for repo {id}: {e}");
+            return redirect_flash(&back, None, Some("server_error"));
+        }
+    }
+    {
+        let conn = db_conn(&state);
+        if db::update_repo(&conn, id, &url, &name, interval_secs, credential_id).is_err() {
+            return redirect_flash(&back, None, Some("server_error"));
+        }
+    }
+    // Sync right away so the page reflects the new URL.
+    let repo = {
+        let conn = db_conn(&state);
+        db::get_repo_for_user(&conn, id, user.0.id)
+    };
+    if let Some(repo) = repo {
+        scanner::trigger_sync(state.clone(), repo);
+    }
+    redirect_flash(&back, Some("repo_updated"), None)
 }
 
 /// `POST /repos/{id}/sync`: force an out-of-band sync. With `?from=repo`
@@ -834,10 +944,21 @@ async fn repo_detail(
         (repo_view(&repo, count, state.progress.get(repo.id)), backups)
     };
     let branches = branch_options(&repo);
+    let creds = {
+        let conn = db_conn(&state);
+        db::list_credentials(&conn, user.0.id)
+            .iter()
+            .map(|c| CredOption {
+                id: c.id,
+                name: c.name.clone(),
+            })
+            .collect::<Vec<_>>()
+    };
     let mut ctx = base_context(Some(&user.0));
     ctx.insert("repo", &repo_row);
     ctx.insert("backups", &backups);
     ctx.insert("branches", &branches);
+    ctx.insert("creds", &creds);
     ctx.insert("flash", &flash_message(query.get("msg")));
     ctx.insert("flash_error", &flash_error(query.get("error")));
     html(&state, "repo.html", ctx)
@@ -1312,6 +1433,7 @@ pub fn router(state: AppState) -> Router {
         .route("/repos", post(add_repo))
         .route("/repos/{id}", get(repo_detail))
         .route("/repos/{id}/scope", post(update_repo_scope))
+        .route("/repos/{id}/edit", post(update_repo))
         .route("/repos/{id}/archive", get(download_archive))
         .route("/repos/{id}/sync", post(sync_now))
         .route("/repos/{id}/delete", post(delete_repo))
