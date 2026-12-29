@@ -1,6 +1,6 @@
 services:
   githoarder:
-    image: ghcr.io/fredericodeveloper/githoarder:latest
+    image: ghcr.io/fredericois/githoarder:latest
     ports:
       - "3000:3000"
     volumes:

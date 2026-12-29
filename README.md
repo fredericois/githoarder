@@ -39,7 +39,7 @@ in GitHoarder's database on this server.
 
 ```sh
 mkdir -p githoarder && cd githoarder
-curl -O https://raw.githubusercontent.com/fredericodeveloper/githoarder/refs/heads/main/docker-compose.yml
+curl -O https://raw.githubusercontent.com/fredericois/githoarder/refs/heads/main/docker-compose.yml
 docker compose up -d
 ```
 
@@ -48,7 +48,7 @@ Open http://localhost:3000 and register the first account; it becomes the admin.
 ## Install from source
 
 ```sh
-git clone https://github.com/fredericodeveloper/githoarder
+git clone https://github.com/fredericois/githoarder
 cd githoarder
 bun run build
 cargo install --path .
